@@ -16,7 +16,7 @@ component file chooser. OpenIDEA v0.1.51 ships API 1.15. To test this branch, us
 
 1. Download the `.oiplugin` asset from [GitHub Releases](https://github.com/faysou/openidea-parquet-plugin/releases).
 1. In OpenIDEA, open **Settings > Plugins**, click the gear, and choose **Install Plugin from Package File…**.
-1. Select the downloaded file, review the unsigned plugin prompt, and confirm installation.
+1. Select the downloaded file, review the publisher and permissions, and confirm installation.
 1. Open a `.parquet` file. To use analytics, enable the optional DuckDB permission and choose your local
    `duckdb` executable under **Settings > Plugins > Parquet Viewer**.
 
@@ -110,6 +110,19 @@ Run `python3 scripts/package.py` after building to create the installable archiv
 commit. GitHub Actions checks that the tag matches the versions in `plugin.toml`, `Cargo.toml`,
 and `package.json`, runs the tests with DuckDB, builds the plugin, and attaches the archive to a
 GitHub Release. One package contains the web assets and the portable WebAssembly component.
+
+Release automation requires two repository Actions secrets:
+
+- `OPENIDEA_PUBLISHER_KEY`: the private signing key for publisher `faysou`.
+- `REGISTRY_TOKEN`: a classic GitHub personal access token with the `public_repo` scope, owned by
+  `faysou`, to push a version branch to `faysou/openidea-plugins` and open a PR in
+  `l0ng-ai/openidea-plugins`.
+
+For each version tag, Actions signs and checks the package before publishing it, then opens a
+registry update PR with its release URL and SHA-256. The publisher must already be registered.
+Older version entries stay in the registry. A maintainer must merge the PR before the marketplace
+offers the update. If the registry step fails, rerun the release job: it uses the published package
+and reuses the version branch and any open PR. Local packages remain unsigned.
 
 ## Architecture and file limits
 

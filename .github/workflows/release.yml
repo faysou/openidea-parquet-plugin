@@ -36,6 +36,7 @@ jobs:
         run: |
           duckdb --version
           node --test --test-concurrency=2
+          python3 -m unittest discover -s test -p 'test_*.py'
           cargo test --locked --lib
           pnpm build
           rustup target add wasm32-wasip2
@@ -62,13 +63,129 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: parquet-viewer
           path: dist
+      - name: Install OpenIDEA plugin CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/l0ng-ai/openidea/releases/latest --jq .tag_name)
+          digest=$(gh api "repos/l0ng-ai/openidea/releases/tags/$tag" \
+            --jq '.assets[] | select(.name == "openidea-plugin-linux-x86_64.gz") | .digest')
+          mkdir -p "$RUNNER_TEMP/openidea-cli"
+          gh release download "$tag" --repo l0ng-ai/openidea \
+            --pattern openidea-plugin-linux-x86_64.gz --dir "$RUNNER_TEMP/openidea-cli"
+          cd "$RUNNER_TEMP/openidea-cli"
+          printf '%s  %s\n' "${digest#sha256:}" openidea-plugin-linux-x86_64.gz | sha256sum --check
+          gunzip -c openidea-plugin-linux-x86_64.gz > openidea-plugin
+          chmod +x openidea-plugin
+          echo "$RUNNER_TEMP/openidea-cli" >> "$GITHUB_PATH"
+      - name: Sign release package
+        env:
+          OPENIDEA_PUBLISHER_KEY: ${{ secrets.OPENIDEA_PUBLISHER_KEY }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/faysou.key"
+          trap 'rm -f "$key"' EXIT
+          python3 - "$key" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          key = os.environ["OPENIDEA_PUBLISHER_KEY"]
+          if not key:
+              raise SystemExit("Set the OPENIDEA_PUBLISHER_KEY Actions secret")
+          path = Path(sys.argv[1])
+          path.touch(mode=0o600, exist_ok=False)
+          path.write_text(key)
+          PY
+          package="$GITHUB_WORKSPACE/dist/faysou.parquet-viewer-${GITHUB_REF_NAME#v}.oiplugin"
+          unzip -q "$package" -d "$RUNNER_TEMP/plugin-source"
+          openidea-plugin pack "$RUNNER_TEMP/plugin-source" --key "$key" --publisher faysou \
+            --out "$RUNNER_TEMP/signed.oiplugin"
+          python3 - "$package" "$RUNNER_TEMP/signed.oiplugin" <<'PY'
+          import sys
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          with ZipFile(sys.argv[2]) as signed:
+              signature = signed.read("SIGNATURE.json")
+          with ZipFile(sys.argv[1], "a", ZIP_DEFLATED) as package:
+              package.writestr("SIGNATURE.json", signature)
+          PY
+          openidea-plugin check "$package"
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.oiplugin --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            --notes "Install with Settings > Plugins > gear > Install Plugin from Package File. Requires an OpenIDEA build with binary web custom editor support (see the README)."
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            rm dist/*.oiplugin
+            gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern '*.oiplugin' --dir dist
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.oiplugin --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+              --notes "Install with Settings > Plugins > gear > Install Plugin from Package File. Requires an OpenIDEA build with binary web custom editor support (see the README)."
+          fi
+      - name: Open marketplace update PR
+        env:
+          GH_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo 'Set the REGISTRY_TOKEN Actions secret to open marketplace update PRs' >&2
+            exit 1
+          fi
+          branch="release/faysou.parquet-viewer-${GITHUB_REF_NAME#v}"
+          git clone https://github.com/l0ng-ai/openidea-plugins.git "$RUNNER_TEMP/registry"
+          cd "$RUNNER_TEMP/registry"
+          git remote add fork https://github.com/faysou/openidea-plugins.git
+          gh auth setup-git
+          if git ls-remote --exit-code --heads fork "$branch" >/dev/null; then
+            git fetch fork "$branch"
+            git checkout -b "$branch" FETCH_HEAD
+          else
+            git checkout -b "$branch"
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/registry-entry.py" \
+            "$GITHUB_WORKSPACE/dist/faysou.parquet-viewer-${GITHUB_REF_NAME#v}.oiplugin" . --tag "$GITHUB_REF_NAME"
+          python3 scripts/registry.py validate
+          mkdir -p "$RUNNER_TEMP/registry-check"
+          cp "$GITHUB_WORKSPACE/dist/faysou.parquet-viewer-${GITHUB_REF_NAME#v}.oiplugin" "$RUNNER_TEMP/registry-check/"
+          python3 - "$RUNNER_TEMP/registry-check/index.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import registry
+
+          index = registry.index_skeleton(registry.load(registry.registry_files()))
+          Path(sys.argv[1]).write_text(json.dumps(index))
+          PY
+          openidea-plugin check "$RUNNER_TEMP/registry-check/faysou.parquet-viewer-${GITHUB_REF_NAME#v}.oiplugin"
+          openidea-plugin index "$RUNNER_TEMP/registry-check" --out "$RUNNER_TEMP/registry-check/index.json"
+          git config user.name faysou
+          git config user.email faysou@users.noreply.github.com
+          git add plugins/faysou.parquet-viewer.toml
+          if ! git diff --cached --quiet; then
+            git commit -m "Update Parquet Viewer to ${GITHUB_REF_NAME#v}"
+            git push fork "$branch"
+          fi
+          existing=$(gh pr list --repo l0ng-ai/openidea-plugins --head "faysou:$branch" --json url --jq '.[0].url')
+          if [ -n "$existing" ]; then
+            echo "$existing"
+          else
+            printf '%s\n\n%s\n\n' \
+              '**Plugin:** faysou.parquet-viewer, https://github.com/faysou/openidea-parquet-plugin' \
+              "**What changed:** https://github.com/faysou/openidea-parquet-plugin/releases/tag/$GITHUB_REF_NAME" \
+              > "$RUNNER_TEMP/registry-pr.md"
+            cat >> "$RUNNER_TEMP/registry-pr.md" <<'EOF'
+          - [x] The package is built from the listed repository and signed with my publisher key.
+          - [x] `openidea-plugin check <package>` passes.
+          EOF
+            gh pr create --repo l0ng-ai/openidea-plugins --base main --head "faysou:$branch" \
+              --title "Update Parquet Viewer to ${GITHUB_REF_NAME#v}" --body-file "$RUNNER_TEMP/registry-pr.md"
+          fi

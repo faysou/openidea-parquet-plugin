@@ -174,7 +174,7 @@ jobs:
             git commit -m "Update Parquet Viewer to ${GITHUB_REF_NAME#v}"
             git push fork "$branch"
           fi
-          existing=$(gh pr list --repo l0ng-ai/openidea-plugins --head "faysou:$branch" --json url --jq '.[0].url')
+          existing=$(gh pr list --repo l0ng-ai/openidea-plugins --head "$branch" --author faysou --json url --jq '.[0].url')
           if [ -n "$existing" ]; then
             echo "$existing"
           else
